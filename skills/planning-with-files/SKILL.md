@@ -28,7 +28,7 @@ hooks:
         - type: command
           command: "[ -n \"${CLAUDE_PLUGIN_ROOT:-}\" ] && exit 0; SH=\"${CLAUDE_SKILL_DIR}/scripts/skill-hook.sh\"; [ -f \"$SH\" ] || SH=$(ls \"$HOME/.claude/skills/planning-with-files/scripts/skill-hook.sh\" \"$HOME/.claude/plugins/marketplaces/planning-with-files/scripts/skill-hook.sh\" 2>/dev/null | head -1); [ -n \"$SH\" ] && [ -f \"$SH\" ] && sh \"$SH\" --event=precompact; exit 0"
 metadata:
-  version: "3.29.3"
+  version: "3.29.4"
 ---
 
 # Planning with Files
@@ -133,8 +133,9 @@ This prevents visual/multimodal information from being lost.
 Before major decisions, read the plan file. This keeps goals in your attention window.
 
 ### 4. Update After Act
-After completing any phase:
-- Mark phase status: `in_progress` → `complete`
+As work progresses, update the plan:
+- Check each item (`[x]`) after verifying its result. Leave unfinished or unverified items unchecked (`[ ]`).
+- Set the phase to `complete` only when its work is verified and no checklist items remain open. If a step is skipped or deferred, record why in a plain note outside the checklist and link any follow-up.
 - Log any errors encountered
 - Note files created/modified
 
