@@ -258,6 +258,12 @@
     "description": "Use when implementation is complete, all tests pass, and you need to decide how to integrate the work - guides completion of development work by presenting structured options for merge, PR, or cleanup"
   },
   {
+    "id": "floo",
+    "path": "skills/floo",
+    "name": "floo",
+    "description": "Use when an agent-built web app needs to go to production: deploying or hosting an app, provisioning managed Postgres, setting env vars or secrets, adding sign-in, scheduled jobs, file storage, or reading production logs, via the Floo MCP server or API."
+  },
+  {
     "id": "frontend-design",
     "path": "skills/frontend-design",
     "name": "frontend-design",
