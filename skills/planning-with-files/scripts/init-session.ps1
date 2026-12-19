@@ -3,7 +3,7 @@
 #        .\init-session.ps1 -PlanDir             # isolated plan with generated slug
 #        .\init-session.ps1 -Autonomous        # v3 autonomous mode (opt-in)
 #        .\init-session.ps1 -Gated             # v3 gated mode (opt-in, implies autonomous)
-# Templates: default, analytics
+# Templates: default, quick, analytics
 #
 # v3 modes (opt-in): -Autonomous / -Gated write a .mode marker next to the plan,
 # reset the .stop_blocks gate counter, clear stale gate markers, write a fresh
@@ -25,18 +25,21 @@ param(
     [string]$Template = "default",
     [switch]$PlanDir,
     [switch]$Autonomous,
-    [switch]$Gated
+    [switch]$Gated,
+    [switch]$Quick
 )
 
 function Show-InitSessionUsage {
     @"
 Usage: .\init-session.ps1 [-Template TYPE] [project-name]
+       .\init-session.ps1 -Quick [project-name]
        .\init-session.ps1 -PlanDir
        .\init-session.ps1 -Autonomous
        .\init-session.ps1 -Gated
 
 Options:
-  -Template TYPE   Use the default or analytics template.
+  -Template TYPE   Use the default, quick or analytics template.
+  -Quick           Plan and verify one outcome in one phase.
   -PlanDir         Create an isolated plan directory without a name.
   -Autonomous      Enable autonomous mode and plan attestation.
   -Gated           Enable autonomous mode with the completion gate.
@@ -98,8 +101,73 @@ $TemplateDir = Join-Path $SkillRoot "templates"
 function Get-Nonce {
     # 16 hex chars for the plan-data delimiter framing (security strand rec 8).
     $bytes = New-Object 'System.Byte[]' 8
-    [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+    $random = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $random.GetBytes($bytes) } finally { $random.Dispose() }
     ($bytes | ForEach-Object { $_.ToString("x2") }) -join ""
+}
+
+function Get-ModeFile([string]$Path) {
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    } catch [System.Management.Automation.ItemNotFoundException] {
+        return $null
+    }
+    # Keep ordinary cloud placeholders. LinkType distinguishes links from
+    # non-redirecting reparse points on Windows.
+    if ($item.PSIsContainer -or $item.IsReadOnly -or
+        ([string]$item.LinkType) -in @('SymbolicLink', 'Junction', 'HardLink') -or
+        ($item.PSObject.Properties['UnixStat'] -and
+            ($item.UnixStat.ItemType -ne 'File' -or $item.UnixStat.HardlinkCount -ne 1))) {
+        throw "Unsafe mode file: $Path"
+    }
+    return $item
+}
+
+function Initialize-ModeFiles([string]$Directory, [string]$MarkerText) {
+    # Generate the nonce and preflight all six names before changing any state.
+    $updates = [ordered]@{
+        '.stop_blocks' = "0`n"
+        '.nonce' = Get-Nonce
+        '.mode' = $MarkerText + [Environment]::NewLine
+    }
+    $stale = @('.gate_last_complete', '.gate_last_progress', '.gate_last_ledger')
+    foreach ($name in @($updates.Keys) + $stale) {
+        $null = Get-ModeFile (Join-Path $Directory $name)
+    }
+
+    $pending = @{}
+    try {
+        foreach ($name in $updates.Keys) {
+            $temp = Join-Path $Directory ('.pwf-mode-' + [Guid]::NewGuid().ToString('N'))
+            $stream = [IO.File]::Open($temp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            try {
+                $pending[$name] = $temp
+                $bytes = [Text.Encoding]::ASCII.GetBytes($updates[$name])
+                $stream.Write($bytes, 0, $bytes.Length)
+                $stream.Flush($true)
+            } finally {
+                $stream.Dispose()
+            }
+        }
+        foreach ($name in $stale) {
+            $path = Join-Path $Directory $name
+            if (Get-ModeFile $path) { [IO.File]::Delete($path) }
+        }
+        # Publish .mode last so a new gate sees the fresh state.
+        foreach ($name in $updates.Keys) {
+            $path = Join-Path $Directory $name
+            $temp = $pending[$name]
+            if (-not (Get-ModeFile $temp)) { throw "Missing temporary mode file." }
+            if (Get-ModeFile $path) {
+                [IO.File]::Replace($temp, $path, [NullString]::Value)
+            } else {
+                [IO.File]::Move($temp, $path)
+            }
+            $pending.Remove($name)
+        }
+    } finally {
+        foreach ($temp in $pending.Values) { [IO.File]::Delete($temp) }
+    }
 }
 
 function Get-PlanSlug([string]$Name) {
@@ -163,8 +231,14 @@ function Format-AttestationFailureReason {
 }
 
 # Validate template
-if ($Template -ne "default" -and $Template -ne "analytics") {
-    Write-Host "Unknown template: $Template (available: default, analytics). Using default."
+if ($Quick) {
+    if ($Template -notin "default", "quick") {
+        [Console]::Error.WriteLine("Cannot combine -Quick with -Template $Template.")
+        exit 1
+    }
+    $Template = "quick"
+} elseif ($Template -notin "default", "quick", "analytics") {
+    Write-Host "Unknown template: $Template (available: default, quick, analytics). Using default."
     $Template = "default"
 }
 
@@ -211,20 +285,40 @@ if ($UsePlanDir) {
     }
 
     $BaseId = "$DATE-$Slug"
-    $PlanId = $BaseId
-    $Counter = 2
-    while (Test-Path -LiteralPath (Join-Path $PlanningRoot $PlanId)) {
-        $PlanId = "$BaseId-$Counter"
-        $Counter++
+    # Share the shell initializer's exclusive claim while reserving a new ID.
+    # DeleteOnClose releases only our claim, including on failure.
+    for ($Counter = 1; ; $Counter++) {
+        $PlanId = if ($Counter -eq 1) { $BaseId } else { "$BaseId-$Counter" }
+        $TargetDir = Join-Path $PlanningRoot $PlanId
+        $claimPath = Join-Path $PlanningRoot ".init-claim-$PlanId"
+        if (Test-Path -LiteralPath $TargetDir) { continue }
+        try {
+            $claim = [IO.FileStream]::new($claimPath, [IO.FileMode]::CreateNew,
+                [IO.FileAccess]::Write, [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
+        } catch [IO.IOException] {
+            # EEXIST on Unix or ERROR_FILE_EXISTS / ERROR_ALREADY_EXISTS on Windows.
+            if (($_.Exception.HResult -band 65535) -in @(17, 80, 183)) { continue }
+            throw
+        }
+        try {
+            if (Test-Path -LiteralPath $TargetDir) { continue }
+            New-Item -ItemType Directory -Path $TargetDir -ErrorAction Stop | Out-Null
+            break
+        } finally {
+            $claim.Dispose()
+        }
     }
-    $TargetDir = Join-Path $PlanningRoot $PlanId
-    New-Item -ItemType Directory -Path $TargetDir -Force -ErrorAction Stop | Out-Null
     $Mode = Get-InheritedMode $Mode
 } else {
     $TargetDir = (Get-Location).Path
 }
 
 $TaskPlanPath = Join-Path $TargetDir "task_plan.md"
+# Quick mode must never attest an earlier task as the new outcome.
+if (-not $UsePlanDir -and $Template -eq "quick" -and $Mode -and (Test-Path -LiteralPath $TaskPlanPath)) {
+    [Console]::Error.WriteLine("Existing task_plan.md. Review it before attesting, or name a new quick plan.")
+    exit 1
+}
 $FindingsPath = Join-Path $TargetDir "findings.md"
 $ProgressPath = Join-Path $TargetDir "progress.md"
 if ($UsePlanDir) {
@@ -246,7 +340,30 @@ try {
 # Create task_plan.md if it doesn't exist
 if (-not (Test-Path -LiteralPath $TaskPlanPath)) {
     $AnalyticsPlan = Join-Path $TemplateDir "analytics_task_plan.md"
-    if ($Template -eq "analytics" -and (Test-Path $AnalyticsPlan)) {
+    if ($Template -eq "quick") {
+        @"
+# Task Plan
+
+## Goal
+[Requested result and boundaries]
+
+## Next Step
+[One safe action]
+
+## Current Phase
+Phase 1
+
+## Phases
+
+### Phase 1: Deliver and verify
+- [ ] [One measurable outcome]
+- Expected evidence: [Check and required result]
+- **Status:** in_progress
+
+## Follow-up
+[What remains, if anything]
+"@ | Out-File -LiteralPath $TaskPlanPath -Encoding UTF8 -ErrorAction Stop
+    } elseif ($Template -eq "analytics" -and (Test-Path $AnalyticsPlan)) {
         Copy-Item -LiteralPath $AnalyticsPlan -Destination $TaskPlanPath -ErrorAction Stop
     } else {
         @"
@@ -306,7 +423,13 @@ Phase 1
 # Create findings.md if it doesn't exist
 if (-not (Test-Path -LiteralPath $FindingsPath)) {
     $AnalyticsFindings = Join-Path $TemplateDir "analytics_findings.md"
-    if ($Template -eq "analytics" -and (Test-Path $AnalyticsFindings)) {
+    if ($Template -eq "quick") {
+        @"
+# Findings & Decisions
+
+[Record constraints, decisions and sources.]
+"@ | Out-File -LiteralPath $FindingsPath -Encoding UTF8 -ErrorAction Stop
+    } elseif ($Template -eq "analytics" -and (Test-Path $AnalyticsFindings)) {
         Copy-Item -LiteralPath $AnalyticsFindings -Destination $FindingsPath -ErrorAction Stop
     } else {
         @"
@@ -337,7 +460,16 @@ if (-not (Test-Path -LiteralPath $FindingsPath)) {
 
 # Create progress.md if it doesn't exist
 if (-not (Test-Path -LiteralPath $ProgressPath)) {
-    if ($Template -eq "analytics") {
+    $CheckpointGuidance = 'After a correction, phase change, error, check or handoff, append one checkpoint line at the end. Include current scope, superseded actions, outcome, tested inputs, latest result, evidence source and next action.'
+    if ($Template -eq "quick") {
+        @"
+# Progress Log
+
+## Session: $DATE
+
+$CheckpointGuidance
+"@ | Out-File -LiteralPath $ProgressPath -Encoding UTF8 -ErrorAction Stop
+    } elseif ($Template -eq "analytics") {
         @"
 # Progress Log
 
@@ -357,6 +489,8 @@ if (-not (Test-Path -LiteralPath $ProgressPath)) {
 ### Errors
 | Error | Resolution |
 |-------|------------|
+
+$CheckpointGuidance
 "@ | Out-File -LiteralPath $ProgressPath -Encoding UTF8 -ErrorAction Stop
     } else {
         @"
@@ -378,6 +512,8 @@ if (-not (Test-Path -LiteralPath $ProgressPath)) {
 ### Errors
 | Error | Resolution |
 |-------|------------|
+
+$CheckpointGuidance
 "@ | Out-File -LiteralPath $ProgressPath -Encoding UTF8 -ErrorAction Stop
     }
     Write-Host "Created $ProgressDisplay"
@@ -389,8 +525,18 @@ if (-not (Test-Path -LiteralPath $ProgressPath)) {
     exit 1
 }
 
+if ($Mode -ne "") {
+    $MarkerText = if ($Mode -eq "gated") { "autonomous gate" } else { "autonomous" }
+    try {
+        Initialize-ModeFiles $TargetDir $MarkerText
+    } catch {
+        Write-Error "Error: could not initialize mode state: $($_.Exception.Message)"
+        exit 1
+    }
+}
+
 if ($UsePlanDir) {
-    # Activate the named plan only after all three planning files are ready.
+    # Activate only after all three planning files and any requested mode state are ready.
     # This matches init-session.sh and prevents a failed initialization from
     # leaving .active_plan pointed at a partial plan directory.
     $pointerSet = $false
@@ -441,33 +587,10 @@ if ($UsePlanDir) {
     Write-Host "Files: task_plan.md, findings.md, progress.md"
 }
 
-# v3 opt-in mode side effects. No-op when -Autonomous/-Gated were not passed, so
-# the default path stays byte-equivalent to v2.43.0. Dotfiles live beside the
-# selected plan; root mode therefore retains the legacy project-root behavior.
 if ($Mode -ne "") {
     $PlanDirPwf = $TargetDir
 
-    # (a) reset the gate block counter and drop the prior run's markers.
-    Set-Content -LiteralPath (Join-Path $PlanDirPwf ".stop_blocks") -Value "0`n" -NoNewline -Encoding ascii
-    foreach ($Marker in @('.gate_last_complete', '.gate_last_progress', '.gate_last_ledger')) {
-        $StaleMarker = Get-Item -LiteralPath (Join-Path $PlanDirPwf $Marker) -Force -ErrorAction SilentlyContinue
-        if ($StaleMarker -and -not $StaleMarker.PSIsContainer) {
-            Remove-Item -LiteralPath $StaleMarker.FullName -Force
-        }
-    }
-
-    # (b) fresh 16-hex nonce for delimiter framing.
-    Set-Content -LiteralPath (Join-Path $PlanDirPwf ".nonce") -Value (Get-Nonce) -NoNewline -Encoding ascii
-
-    # mode marker. gated implies autonomous, so it carries both tokens.
-    if ($Mode -eq "gated") {
-        $MarkerText = "autonomous gate"
-    } else {
-        $MarkerText = "autonomous"
-    }
-    Set-Content -LiteralPath (Join-Path $PlanDirPwf ".mode") -Value $MarkerText -Encoding ascii
-
-    # (c) auto-attest (attestation default-on in v3 modes, security strand rec 1).
+    # Auto-attest the selected plan.
     # attest-plan.ps1 intentionally refuses non-Windows hosts because its secure
     # no-follow implementation uses Win32 handles. On Unix, use the POSIX
     # attester instead. Slug mode binds PWF_PLAN_ROOT and PLAN_ID to the plan
