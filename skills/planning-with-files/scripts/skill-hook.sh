@@ -144,7 +144,14 @@ run_inject() {
 # Preflight has no use for the host payload. Reserve stdin for classification
 # and session admission, even if the shell injector needs a path helper.
 _preflight="$(sh "$INJECT_PLAN" --context=preflight </dev/null 2>/dev/null)" || exit 0
-if [ "$_preflight" != "PWF_PLAN_ELIGIBLE_V1" ]; then
+# Opted-in prompts need the same classification for selector notices as
+# for a plan. The normal prompt path below still validates before admission
+# and clears the old view even when the selected plan disappeared.
+_filter_prompt=0
+if [ "$EVENT" = "userprompt" ] && [ "${PWF_SKIP_SLASH:-}" = "1" ]; then
+    _filter_prompt=1
+fi
+if [ "$_preflight" != "PWF_PLAN_ELIGIBLE_V1" ] && [ "$_filter_prompt" = 0 ]; then
     # No project data is read by this recovery-only operation. A pre-existing
     # cache may describe context lost while the plan was temporarily absent.
     # Missing helper/interpreter preserves the dependency-free refusal path.
@@ -188,7 +195,10 @@ fi
 
 PARSED_IDENTITY=""
 HOOK_PAYLOAD=""
-if [ "$EVENT" = "stop" ]; then
+if [ "$_filter_prompt" = 1 ]; then
+    # Keep one copy for identity and slash-command classification.
+    HOOK_PAYLOAD="$(cat 2>/dev/null)" || HOOK_PAYLOAD=""
+elif [ "$EVENT" = "stop" ]; then
     # Stop's consumer must receive Claude's original JSON so stop_hook_active
     # can prevent recursive continuation.  Stop payloads are bounded host
     # metadata; command substitution preserves the JSON while trimming only
@@ -241,7 +251,7 @@ if [ -n "$PWF_PYTHON" ]; then
     # session cannot suppress one another.  Old hosts without prompt_id still
     # use UserPromptSubmit re-arming for the main agent; subagents without a
     # turn id skip throttling rather than risk a permanent marker.
-    if [ "$EVENT" = "stop" ]; then
+    if [ "$EVENT" = "stop" ] || [ -n "$HOOK_PAYLOAD" ]; then
         PARSED_IDENTITY="$(printf '%s' "$HOOK_PAYLOAD" | parse_identity)" \
             || PARSED_IDENTITY=""
     elif [ "$_TOOL_PAYLOAD_CAPTURED" = 1 ]; then
@@ -469,6 +479,13 @@ case "$EVENT" in
     userprompt)
         clear_turn_marker
         [ -f "$INJECT_PLAN" ] || exit 0
+        if [ -n "$HOOK_PAYLOAD" ] && [ -n "$PWF_PYTHON" ] && [ -f "$FAST_PATH" ]; then
+            _command=$(printf '%s' "$HOOK_PAYLOAD" | "$PWF_PYTHON" -I -B "$FAST_PATH" --hook-slash 2>/dev/null) || _command=""
+            if [ "$_command" = "slash" ]; then
+                "$PWF_PYTHON" -I -B "$FAST_PATH" --pretool-cache clear >/dev/null 2>&1 || :
+                exit 0
+            fi
+        fi
         # Plain stdout is explicitly model context for UserPromptSubmit.  Do
         # not capture or reframe it: preserve injector output byte-for-byte.
         run_inject userprompt || :
