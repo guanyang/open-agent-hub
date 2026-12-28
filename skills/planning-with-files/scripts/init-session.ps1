@@ -197,16 +197,16 @@ function Get-ShortId {
 
 function Get-InheritedMode([string]$CurrentMode) {
     $RootModePath = Join-Path (Get-Location).Path ".mode"
-    if (-not (Test-Path -LiteralPath $RootModePath)) {
+    if (-not (Test-Path -LiteralPath $RootModePath -PathType Leaf)) {
         return $CurrentMode
     }
     if ($CurrentMode -eq "gated") {
         return $CurrentMode
     }
 
-    $RootMode = Get-Content -LiteralPath $RootModePath -Raw -ErrorAction SilentlyContinue
-    # Case-sensitive like inherit_root_mode in init-session.sh and the injector.
-    if ($RootMode -cmatch 'gate') {
+    $RootMode = Get-Content -LiteralPath $RootModePath -Encoding UTF8 -Raw -ErrorAction SilentlyContinue
+    # Match the exact, case-sensitive gate token used by both completion checkers.
+    if ($RootMode -cmatch '(^|[ \t\r\n\v\f])gate([ \t\r\n\v\f]|$)') {
         return "gated"
     }
     if ($RootMode -cmatch 'autonomous') {
@@ -619,8 +619,14 @@ if ($UsePlanDir) {
         if ($LASTEXITCODE -ne 0) { break }
     }
     if (-not $pointerSet) {
-        Write-Error "Error: could not safely update the active plan pointer at $(Join-Path $PlanningRoot '.active_plan')."
-        exit 1
+        # Creation already finished. Another session may be using the new
+        # plan, so leave it intact and distinguish this from a failed init.
+        [Console]::Error.WriteLine("Partial success: created plan $PlanId but could not confirm activation.")
+        [Console]::Error.WriteLine("Inspect the plan and active pointer before retrying:")
+        [Console]::Error.WriteLine("  plan: $TargetDir")
+        [Console]::Error.WriteLine("  pointer: $(Join-Path $PlanningRoot '.active_plan')")
+        if ($Mode) { [Console]::Error.WriteLine("Automatic attestation has not run. Review the plan before attesting.") }
+        exit 2
     }
 }
 } finally {

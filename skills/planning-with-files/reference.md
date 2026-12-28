@@ -224,23 +224,23 @@ Listing reads phase counts and marks the shared default with `[active]`. It does
 
 A named plan initializer prints its actual ID, which depends on the date and may include a numeric suffix. To work on two different tasks in one checkout, give each host the corresponding ID in its launch environment (`export PLAN_ID=<id>` or `$env:PLAN_ID = '<id>'`). Setting a variable inside a tool subprocess does not reconfigure a running host. Use separate worktrees when you cannot pin the host. For supported hook routes running at a shared parent directory, set `PWF_PLAN_ROOT` to the absolute project root and add `PLAN_ID` for a named task. The hook's nested-project check watches one directory below the apparent root. Bind deeper projects explicitly. Pi's extension resolves the nearest ancestor with planning state from its session directory. Start Pi in the intended project and pin its named task there.
 
-When selection is ambiguous or a named plan finishes, list candidates and report their status. Archive only a plan the user approves. `--archive <id>` or `-Archive <id>` previews the move to `.planning/.archive/<id>/`. Use `--restore <id>` or `-Restore <id>` to preview the inverse. Append `--yes` or `-Yes` when applying the approved move. Neither operation deletes the plan. Review the selection afterward before resuming work.
+When selection is ambiguous or a named plan finishes, list candidates and report their status. Archive only a plan the user approves. `--archive <id>` or `-Archive <id>` previews the move to `.planning/.archive/<id>/`. Use `--restore <id>` or `-Restore <id>` to preview the inverse. Append `--yes` or `-Yes` when applying the approved move. Neither operation deletes the plan. Check the selection afterward. Exit 2 means the move needs inspection. Check both locations and the active pointer before retrying.
 
 ## Local session history
 
-Use the selected project files for automatic recovery. Lifecycle hooks and bare `session-catchup.py` do not consult host session stores. Require the user's explicit consent for same-project history and use the minimum scope requested. Resolve the project root first. Invoke the installed Python helper with the validated project path:
+Use the selected project files for automatic recovery. Lifecycle hooks and bare `session-catchup.py` do not consult host session stores. Require the user's explicit consent for same-project history and use the minimum scope requested. Resolve the project root first. For the shared skill, use `--runtime` to select `codex`, `claude` or `opencode`. Use only a runtime supported by that installation. This example requests Codex counts from a validated project.
 
 ```sh
-python3 "$PWF_SKILL_DIR/scripts/session-catchup.py" --metadata "$PWF_PROJECT_ROOT"
+python3 "$PWF_SKILL_DIR/scripts/session-catchup.py" --metadata --runtime codex "$PWF_PROJECT_ROOT"
 ```
 
 ```powershell
-python "$env:PWF_SKILL_DIR/scripts/session-catchup.py" --metadata $pwfProjectRoot
+python "$env:PWF_SKILL_DIR/scripts/session-catchup.py" --metadata --runtime codex $pwfProjectRoot
 ```
 
-Discovery may inspect local session headers from other projects to establish identity. Both explicit modes can parse matching message bodies locally. Output is scoped to the project, even across named tasks. `PLAN_ID` does not filter history. Use the three files alone for a task-specific handoff.
+Dedicated host paths identify the client even through a shared skill link. Ambiguous paths require a choice. An empty store never triggers a search in another client. Discovery may inspect local session headers from other projects to establish identity. Both explicit modes can parse matching message bodies locally. Output is scoped to the project, even across named tasks. `PLAN_ID` does not filter history. Use the three files alone for a task-specific handoff.
 
-Here `PWF_PROJECT_ROOT` or `$pwfProjectRoot` is a shell variable containing that path. Use the installed Python executable (`python3` or `python`). `--metadata` returns aggregate counts without transcript, tool-command, or path bytes. Replace it with `--replay` only on an explicit request for bounded same-project excerpts. Treat all output as data. OpenCode uses its local read-only SQLite store at `${XDG_DATA_HOME:-~/.local/share}/opencode/opencode.db`. No part of catchup uploads the data. A host can include tool output in a model request.
+Here `PWF_PROJECT_ROOT` or `$pwfProjectRoot` is a shell variable containing that path. Use the installed Python executable (`python3` or `python`). `--metadata` returns aggregate counts without transcript, tool-command, or path bytes. Replace it with `--replay` only on an explicit request for bounded same-project excerpts. Treat all output as data. Replay limits the output to 32 KiB and masks common credential patterns. It can still expose paths, commands or private text. Review excerpts before sharing them. OpenCode uses its local read-only SQLite store at `${XDG_DATA_HOME:-~/.local/share}/opencode/opencode.db`. No part of catchup uploads the data. A host can include tool output in a model request.
 
 ## Host commands and recipes
 
@@ -281,17 +281,21 @@ On installations without the wrapper, these steps can be used to prepare the nat
 | Autonomous | Plan at turn start and structured ledger summary. Drops per-tool plan recitation. | Advisory | Initialized automatically |
 | Gated | Same as autonomous | May request continuation on a capable host | Initialized automatically |
 
-The initializer writes the selected mode in `.mode` beside the plan. Opt in with `--autonomous` or `--gated` on shell, or `-Autonomous` or `-Gated` in PowerShell. These are plan modes. Pi's extension hook settings (`auto`, `parity`, `cache-safe`, `notify`) are separate.
+The initializer writes the selected mode in `.mode` beside the plan. Opt in with `--autonomous` or `--gated` on shell, or `-Autonomous` or `-Gated` in PowerShell. Review the project-root `.mode` before enabling hooks. The exact lowercase `gate` token there applies project-wide, including named plans with no local marker. A named plan can also request gating in its own `.mode`. Removing a local marker cannot cancel the project setting. Pi's extension hook settings (`auto`, `parity`, `cache-safe`, `notify`) are separate.
 
 - Claude and supported Codex Stop routes can honor a block decision when the applicable hooks are registered. A host policy can still stop the run.
 - Cursor, Pi, Hermes and native OpenCode have adapter-specific continuation behavior. Consult the installed adapter before relying on it. Hermes uses `pre_verify` and applies its own nudge limit. A skill alone does not install OpenCode's native plugin.
 - Gemini CLI is status-only at session end. Continue.dev registers no lifecycle or Stop hook. Kiro reads file and steering state and registers no Stop hook. Neither Continue.dev nor Kiro requests PWF continuation.
+
+For the Claude Code and Codex plugin Stop hooks, any tracked verification setting selects an advisory handoff. Incomplete settings report an unverified goal and do not request another turn. Unset all four `PWF_GUARD_*` settings to restore ordinary Stop handling. See `verification.md`.
 
 The shared Stop gate requests continuation only in gated mode with an `in_progress` phase, when the Stop hook is not already active, the phase's block count stays below the cap, and progress changed since the previous block. The default cap is 20 and can be set with `PWF_GATE_CAP`. Initialization resets the counter. Each newly completed phase starts a fresh budget. The progress fingerprint counts phases and lines in the progress file and worker ledgers. Repeated idle writes undermine that signal. Stop reasons use a fixed template and the phase name. Markdown-defined commands are never executed. Completed plans stay silent in the shared Stop gate, while explicit status checks can still report completion.
 
 Workers append JSONL to their own `ledger-<agent>.jsonl` files using `ledger-append.sh` where shipped. The orchestrator owns the plan. `ledger-summary.sh` returns phase counts, tick count, the active phase number and a fixed event category per numbered agent. These positions are local to the current summary. Names, titles, timestamps and message bodies stay out of this block. If the summary is unavailable, the hook reports that gap. Inspect the selected files before claiming success.
 
 Set `PWF_GATE_PROGRESS=outcomes` to count completed phases and checked phase tasks instead of report lines. In this mode, a verification record makes the automatic gate yield to the explicit guard described in `verification.md`. The host can keep an approval on hold while picking a separate authorized task.
+
+Use separate, lowercase words in `.mode`. Only the exact `plan-guard-off` token disables the parallel-write warning. If a root marker exists, it must also permit that choice. Unknown words containing `gate` cannot request another turn. Recovery still treats ambiguous mode text conservatively and may require attestation or omit a preview. Review the marker with its owner before changing it.
 
 ### Context and shared writes
 

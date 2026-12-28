@@ -1,14 +1,12 @@
 #!/bin/sh
 # planning-with-files: Stop-hook dispatcher for the v3 completion gate.
 #
-# Thin wrapper: discover check-complete.sh (sibling first, then the known
-# install paths) and run it with --gate, passing the Stop hook's stdin JSON
-# through so check-complete can read stop_hook_active and apply the gate
-# decision table. check-complete in --gate mode is the host-aware termination
-# oracle (W1A); without --gate it keeps the legacy advisory echo behavior.
+# Any tracked guard setting selects a read-only handoff. Otherwise pass the
+# Stop payload to check-complete.sh --gate, where either the project or the
+# selected plan can request gated mode and stop_hook_active prevents recursion.
 #
 # Without a tracked Stop request, exit with check-complete's code.
-# In legacy mode (no .mode file) check-complete --gate never blocks.
+# Without a gate token in either location, the phase checker stays advisory.
 
 set -u
 
@@ -75,6 +73,9 @@ payload = json.loads(raw) if raw.strip() else {}
 if not isinstance(payload, dict) or Path(payload.get("cwd", Path.cwd())) != Path.cwd():
     sys.exit(1)
 
+# Distinguish an admitted session with invalid pins from a caller whose
+# identity could not be established. This marker never leaves the wrapper.
+print("admitted:", end="", flush=True)
 scope = os.environ.get("PWF_GUARD_SCOPE", "")
 directory = os.environ.get("PWF_GUARD_DIR", "")
 names = os.environ.get("PWF_GUARD_REQUIRE", "").split(" ")
@@ -85,10 +86,14 @@ if (not re.fullmatch(r"[a-f0-9]{64}", scope) or not Path(directory).is_absolute(
         or (independent is not None and names.count(independent) != 1)):
     sys.exit(1)
 extra = ["--independent", independent] if independent is not None else []
+# The verifier needs task selection, not the host credentials or hook payload.
+keep = ("PWF_PLAN_ROOT", "PLAN_ID", "PLANNING_DISABLED", "SYSTEMROOT", "WINDIR",
+        "LANG", "LC_ALL", "LC_CTYPE")
 result = subprocess.run(
     [sys.executable, "-I", "-B", str(verifier), "--json", "--expect-dir", directory,
      "guard", "--scope", scope, "--require", *names, *extra, "--stop"],
     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5,
+    env={key: os.environ[key] for key in keep if key in os.environ},
 )
 report = json.loads(result.stdout) if result.returncode == 0 else {}
 if independent is not None and report.get("independent") != {
@@ -99,15 +104,24 @@ if report.get("verified") is True and report.get("scope") == scope and report.ge
 ' "$0"
 }
 
-# A malformed review request must never fall back to the legacy phase gate.
-if [ "${PWF_GUARD_INDEPENDENT+x}" = x ] || {
-    [ -n "${PWF_GUARD_SCOPE:-}" ] && [ -n "${PWF_GUARD_DIR:-}" ] && [ -n "${PWF_GUARD_REQUIRE:-}" ]
-}; then
-    _result=$(tracked_stop 2>/dev/null) || _result=""
+# Any supplied guard setting selects a read-only handoff. Presence matters:
+# an empty or incomplete configuration must never spend a continuation.
+if [ "${PWF_GUARD_SCOPE+x}" = x ] || [ "${PWF_GUARD_DIR+x}" = x ] ||
+    [ "${PWF_GUARD_REQUIRE+x}" = x ] || [ "${PWF_GUARD_INDEPENDENT+x}" = x ]; then
+    _status=0
+    _result=$(tracked_stop 2>/dev/null) || _status=$?
     case "$_result" in
-        verified|skip) ;;
-        *) printf '%s\n' '[planning-with-files] Tracked goal unverified. Review the current scope and check results before claiming completion.' ;;
+        skip) exit 0 ;;
+        admitted:verified) [ "$_status" -ne 0 ] || exit 0 ;;
+        admitted:*) ;;
+        *)
+            # Without admission, do not address a possibly detached session,
+            # probe an unchecked root pin or emit a reminder to a subagent.
+            if [ "${PWF_SKIP_SUBAGENTS:-}" = 1 ] || [ -n "${PWF_PLAN_ROOT:-}" ] ||
+                [ -e .planning/sessions ] || [ -L .planning/sessions ]; then exit 0; fi
+            ;;
     esac
+    printf '%s\n' '[planning-with-files] Tracked goal unverified. Review the current scope and check results before claiming completion.'
     exit 0
 fi
 
