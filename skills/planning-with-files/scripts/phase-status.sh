@@ -293,6 +293,26 @@ TMP_FILE="$(mktemp "${PLAN_FILE}.tmp.XXXXXXXX")" || {
     exit 1
 }
 
+# mktemp creates the file 0600 and the rename would leave the plan that way.
+# Copy only ordinary permissions. A new inode must not inherit special bits.
+# If either stat fails, keep the replacement private.
+copy_plan_mode() {
+    plan_attrs="$(stat -c '%g %a' "${PLAN_FILE}" 2>/dev/null ||
+        stat -f '%g %Lp' "${PLAN_FILE}" 2>/dev/null)" || return 0
+    plan_group="${plan_attrs% *}"
+    plan_mode=$((0${plan_attrs#* } & 0777))
+    tmp_group="$(stat -c '%g' "${TMP_FILE}" 2>/dev/null ||
+        stat -f '%g' "${TMP_FILE}" 2>/dev/null)" || return 0
+    if [ "${tmp_group}" != "${plan_group}" ] &&
+        ! chgrp "${plan_group}" "${TMP_FILE}" 2>/dev/null; then
+        # Users may move between the group and other classes in either
+        # direction. Grant both only the permissions they had in common.
+        shared=$(( (plan_mode >> 3) & plan_mode & 07 ))
+        plan_mode=$(( (plan_mode & 0700) | (shared << 3) | shared ))
+    fi
+    chmod "$(printf '%o' "${plan_mode}")" "${TMP_FILE}" 2>/dev/null || true
+}
+
 do_write() {
     rewrite "${PLAN_FILE}" "${TMP_FILE}" || {
         rewrite_status=$?
@@ -301,6 +321,7 @@ do_write() {
         fi
         return 1
     }
+    copy_plan_mode
     mv -f "${TMP_FILE}" "${PLAN_FILE}"
 }
 
