@@ -163,12 +163,44 @@ if [ -n "$EXPLICIT_ROOT" ]; then
     fi
 fi
 
+# Match the plugins: drop U+0300..U+036F after NFD and keep ASCII letters.
+# Group the resulting letter mappings by UTF-8 prefix and final byte.
+# Use octal bytes with LC_ALL=C because BSD sed has no \x escapes.
+fold_accents() {
+    printf 's/\314[\200-\277]//g;s/\315[\200-\257]//g;'
+    printf 's/\303[\200-\205\240-\245]/a/g;s/\303[\207\247]/c/g;s/\303[\210-\213\250-\253]/e/g;'
+    printf 's/\303[\214-\217\254-\257]/i/g;s/\303[\221\261]/n/g;s/\303[\222-\226\262-\266]/o/g;'
+    printf 's/\303[\231-\234\271-\274]/u/g;s/\303[\235\275\277]/y/g;'
+    printf 's/\304[\200-\205]/a/g;s/\304[\206-\215]/c/g;s/\304[\216\217]/d/g;s/\304[\222-\233]/e/g;'
+    printf 's/\304[\234-\243]/g/g;s/\304[\244\245]/h/g;s/\304[\250-\260]/i/g;s/\304[\264\265]/j/g;'
+    printf 's/\304[\266\267]/k/g;s/\304[\271-\276]/l/g;s/\305[\203-\210]/n/g;s/\305[\214-\221]/o/g;'
+    printf 's/\305[\224-\231]/r/g;s/\305[\232-\241]/s/g;s/\305[\242-\245]/t/g;s/\305[\250-\263]/u/g;'
+    printf 's/\305[\264\265]/w/g;s/\305[\266-\270]/y/g;s/\305[\271-\276]/z/g;'
+    printf 's/\306[\240\241]/o/g;s/\306[\257\260]/u/g;s/\307[\215\216\236-\241\272\273]/a/g;'
+    printf 's/\307[\217\220]/i/g;s/\307[\221\222\252-\255]/o/g;s/\307[\223-\234]/u/g;'
+    printf 's/\307[\246\247\264\265]/g/g;s/\307[\250\251]/k/g;s/\307\260/j/g;s/\307[\270\271]/n/g;'
+    printf 's/\310[\200-\203\246\247]/a/g;s/\310[\204-\207\250\251]/e/g;s/\310[\210-\213]/i/g;'
+    printf 's/\310[\214-\217\252-\261]/o/g;s/\310[\220-\223]/r/g;s/\310[\224-\227]/u/g;s/\310[\230\231]/s/g;'
+    printf 's/\310[\232\233]/t/g;s/\310[\236\237]/h/g;s/\310[\262\263]/y/g;s/\341\270[\200\201]/a/g;'
+    printf 's/\341\270[\202-\207]/b/g;s/\341\270[\210\211]/c/g;s/\341\270[\212-\223]/d/g;'
+    printf 's/\341\270[\224-\235]/e/g;s/\341\270[\236\237]/f/g;s/\341\270[\240\241]/g/g;'
+    printf 's/\341\270[\242-\253]/h/g;s/\341\270[\254-\257]/i/g;s/\341\270[\260-\265]/k/g;'
+    printf 's/\341\270[\266-\275]/l/g;s/\341\270[\276\277]/m/g;s/\341\271[\200-\203]/m/g;'
+    printf 's/\341\271[\204-\213]/n/g;s/\341\271[\214-\223]/o/g;s/\341\271[\224-\227]/p/g;'
+    printf 's/\341\271[\230-\237]/r/g;s/\341\271[\240-\251]/s/g;s/\341\271[\252-\261]/t/g;'
+    printf 's/\341\271[\262-\273]/u/g;s/\341\271[\274-\277]/v/g;s/\341\272[\200-\211\230]/w/g;'
+    printf 's/\341\272[\212-\215]/x/g;s/\341\272[\216\217\231]/y/g;s/\341\272[\220-\225]/z/g;'
+    printf 's/\341\272\226/h/g;s/\341\272\227/t/g;s/\341\272[\240-\267]/a/g;s/\341\272[\270-\277]/e/g;'
+    printf 's/\341\273[\200-\207]/e/g;s/\341\273[\210-\213]/i/g;s/\341\273[\214-\243]/o/g;'
+    printf 's/\341\273[\244-\261]/u/g;s/\341\273[\262-\271]/y/g;s/\342\204\252/k/g;s/\342\204\253/a/g'
+}
+
 slugify() {
     # Lowercase, non-alphanumerics → '-', collapse repeats, trim leading/trailing '-'
     printf '%s' "$1" \
-        | tr '[:upper:]' '[:lower:]' \
-        | tr '\r\n' '--' \
-        | sed -e 's/[^a-z0-9]/-/g' -e 's/-\{2,\}/-/g' -e 's/^-//' -e 's/-$//' \
+        | LC_ALL=C tr '[:upper:]' '[:lower:]' \
+        | LC_ALL=C tr '\r\n' '--' \
+        | LC_ALL=C sed -e 's/[^a-z0-9]/-/g' -e 's/-\{2,\}/-/g' -e 's/^-//' -e 's/-$//' \
         | cut -c1-40
 }
 
@@ -803,8 +835,12 @@ publish_named_plan() (
         # The source can be on a different filesystem. Copy privately first,
         # then publish local files by rename. The resolver discovers the plan
         # only when the complete task_plan.md arrives last.
+        # A plugin must not reuse a generated ID for a literal name like "Resume 2".
+        if [ "$folded" != "$PROJECT_NAME" ] || [ "$PLAN_ID" != "$BASE_ID" ]; then
+            : > "$staged_plan/.generated-id"
+        fi
         cp -R "$staged_plan" "$pending/ready"
-        for file in findings.md progress.md .mode .nonce .stop_blocks .attestation task_plan.md; do
+        for file in findings.md progress.md .generated-id .mode .nonce .stop_blocks .attestation task_plan.md; do
             source_file="$pending/ready/$file"
             [ -f "$source_file" ] || continue
             if ! mv -i "$source_file" . </dev/null || [ -e "$source_file" ]; then
@@ -823,7 +859,10 @@ publish_named_plan() (
 )
 
 if [ "$SLUG_MODE" -eq 1 ]; then
-    SLUG="$(slugify "$PROJECT_NAME")"
+    # Keep trailing newlines through command substitution until slugify maps them.
+    folded="$(printf '%s.' "$PROJECT_NAME" | LC_ALL=C sed -e "$(fold_accents)")"
+    folded="${folded%.}"
+    SLUG="$(slugify "$folded")"
     if [ -z "$SLUG" ]; then
         SLUG="untitled-$(short_uuid)"
     fi
